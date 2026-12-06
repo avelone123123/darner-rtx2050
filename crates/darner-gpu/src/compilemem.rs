@@ -99,12 +99,14 @@ impl Estimator {
     }
 
     /// Bytes one compile is expected to take.
-    pub(crate) fn expected(&self) -> u64 {
+    pub(crate) fn expected_for(&self, least: u64) -> u64 {
         if self.samples < TRUSTED_AFTER {
-            // Not trusted yet: the guess, or a bigger one already seen.
             return FIRST_GUESS.max(self.peak as u64).min(MOST);
         }
-        ((self.mean * 1.5).max(self.peak * 0.5) as u64).clamp(LEAST, MOST)
+        ((self.mean * 1.5).max(self.peak * 0.5) as u64).clamp(least, MOST)
+    }
+    pub(crate) fn expected(&self) -> u64 {
+        self.expected_for(LEAST)
     }
 }
 
@@ -159,8 +161,11 @@ impl State {
         gated: bool,
         just_failed: bool,
     ) -> (Verdict, u64) {
+        let expected = self.estimator.expected_for(
+            if !cfg!(test) && crate::residency::is_16gb_host() { 64 * MB } else { LEAST },
+        );
         let mut verdict = if gated {
-            admit(figures, floors, self.running.len(), self.estimator.expected(), just_failed)
+            admit(figures, floors, self.running.len(), expected, just_failed)
         } else {
             Verdict::Allow
         };
@@ -619,5 +624,14 @@ mod tests {
         assert_eq!(permit.is_none(), crate::memguard::take_deferred());
         drop(permit);
         assert!(!crate::memguard::take_deferred());
+    }
+    #[test]
+    fn small_host_compilemem_expected_uses_64mb_floor_after_warmup() {
+        let mut e = Estimator::default();
+        for _ in 0..TRUSTED_AFTER {
+            e.record(3 * MB);
+        }
+        assert_eq!(e.expected(), LEAST);
+        assert_eq!(e.expected_for(64 * MB), 64 * MB);
     }
 }

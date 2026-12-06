@@ -308,6 +308,9 @@ fn vendor(device: &ID3D12Device) -> Option<u32> {
 pub(crate) fn amd(device: &ID3D12Device) -> bool {
     vendor(device) == Some(0x1002)
 }
+pub(crate) fn nvidia(device: &ID3D12Device) -> bool {
+    vendor(device) == Some(0x10de)
+}
 
 /// Whether `device`'s card runs indirect dispatches of more than 65,535
 /// groups in x as asked ([`widest`]): AMD's and NVIDIA's.

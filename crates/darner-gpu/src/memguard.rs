@@ -87,11 +87,16 @@ impl Verdict {
 }
 
 /// The floors the switches name; a value that is not a number is the default.
-pub(crate) fn floors_of(physical_mb: Option<&str>, commit_mb: Option<&str>) -> Floors {
+pub(crate) fn floors_for(physical_mb: Option<&str>, commit_mb: Option<&str>, small_ram: bool) -> Floors {
     let mb = |v: Option<&str>, default: u64| {
         v.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default).saturating_mul(1 << 20)
     };
-    Floors { physical: mb(physical_mb, PHYSICAL_FLOOR_MB), commit: mb(commit_mb, COMMIT_FLOOR_MB) }
+    let (phys_def, commit_def) = if small_ram { (256, 2048) } else { (PHYSICAL_FLOOR_MB, COMMIT_FLOOR_MB) };
+    Floors { physical: mb(physical_mb, phys_def), commit: mb(commit_mb, commit_def) }
+}
+#[cfg(test)]
+pub(crate) fn floors_of(physical_mb: Option<&str>, commit_mb: Option<&str>) -> Floors {
+    floors_for(physical_mb, commit_mb, false)
 }
 
 /// Whether `size` more bytes may be taken. Unknown figures (the call failed)
@@ -119,9 +124,10 @@ pub(crate) fn figures_now() -> Option<Figures> {
 pub(crate) fn floors() -> Floors {
     static FLOORS: std::sync::OnceLock<Floors> = std::sync::OnceLock::new();
     *FLOORS.get_or_init(|| {
-        let floors = floors_of(
+        let floors = floors_for(
             std::env::var("DARNER_MEMORY_FLOOR_MB").ok().as_deref(),
             std::env::var("DARNER_COMMIT_FLOOR_MB").ok().as_deref(),
+            !cfg!(test) && crate::residency::is_16gb_host(),
         );
         tracing::info!(
             physical_mb = floors.physical >> 20,
@@ -252,5 +258,16 @@ mod tests {
         assert!(super::deferred(), "looking does not take it");
         assert!(super::take_deferred(), "refused: told");
         assert!(!super::take_deferred(), "and taken");
+    }
+    #[test]
+    fn small_host_ram_scales_memguard_defaults() {
+        assert_eq!(
+            super::floors_for(None, None, true),
+            Floors { physical: 256 * MB, commit: 2 * GB }
+        );
+        assert_eq!(
+            super::floors_for(Some("512"), Some("3072"), true),
+            Floors { physical: 512 * MB, commit: 3 * GB }
+        );
     }
 }

@@ -381,7 +381,8 @@ impl CardCpu {
 pub(crate) fn no_mirror() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("DARNER_NO_MIRROR").is_some_and(|v| v == "1");
+        let on = std::env::var_os("DARNER_NO_MIRROR")
+            .map_or_else(|| !cfg!(test) && crate::residency::is_16gb_host(), |v| v == "1");
         if on {
             tracing::info!(frames = no_mirror_frames(), "DARNER_NO_MIRROR=1: copies in the card's memory keep no CPU mirror while no shader writes them");
         }
@@ -791,16 +792,24 @@ fn resolve_card_limits(
 /// on `>= 20 GiB` budgets), and explicit env vars always override. The budget
 /// is `Host::video_memory`'s, which `DARNER_VRAM_BUDGET_MB` already caps: 4096
 /// gives 737 MiB, not the 2048 of the card's own budget.
+fn cap_small_vram_card_max(max_bytes: u64, vram_budget: Option<u64>, max_mb_override: Option<u64>) -> u64 {
+    if max_mb_override.is_none() && vram_budget.is_some_and(|b| b <= (3600 << 20)) {
+        return max_bytes.min(192 << 20);
+    }
+    max_bytes
+}
 fn card_limits() -> (u64, u64) {
     static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     *LIMITS.get_or_init(|| {
         let env_mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
         let vram_budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+        let max_override = env_mb("DARNER_CARD_BUFFERS_MB");
         let (mut min_bytes, max_bytes) = resolve_card_limits(
             vram_budget,
             env_mb("DARNER_CARD_BUFFERS_MIN_MB"),
-            env_mb("DARNER_CARD_BUFFERS_MB"),
+            max_override,
         );
+        let max_bytes = cap_small_vram_card_max(max_bytes, vram_budget, max_override);
         // `DARNER_CARD_BUFFERS_MIN_KB` (after fxceless c36971b2) says the
         // least size in KiB, so that it can go under 1 MiB: 64 is every title
         // buffer. Copies under 1 MiB are nearly all there are and few bytes;
@@ -1522,11 +1531,21 @@ static ARENA_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 static ARENA_SPILLED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// The most [`ARENA_CARD_BYTES`] may come to: 4 GiB unless `DARNER_MEMORY_CARD_MB` says otherwise.
+fn default_arena_card_mb(budget: Option<u64>, bvh_builder: bool) -> u64 {
+    if budget.is_some_and(|b| b <= (5u64 << 30)) && !bvh_builder { 0 } else { 4096 }
+}
 fn arena_card_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
         let mb = std::env::var("DARNER_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        mb.unwrap_or(4096) << 20
+        let default_mb = if cfg!(test) {
+            4096
+        } else {
+            let budget = host().and_then(|h| h.video_memory()).map(|[b, ..]| b);
+            let bvh = std::env::var_os("DARNER_BVH_BUILDER").is_some_and(|v| v == "1");
+            default_arena_card_mb(budget, bvh)
+        };
+        mb.unwrap_or(default_mb) << 20
     })
 }
 
@@ -12559,7 +12578,10 @@ const WINDOW: u64 = 4 << 20;
 fn window() -> u64 {
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| {
-        let kb = std::env::var("DARNER_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let kb = std::env::var("DARNER_WINDOW_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .or_else(|| (!cfg!(test) && crate::residency::is_16gb_host()).then_some(1024));
         grid(kb)
     })
 }
@@ -12659,7 +12681,10 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 /// tail is that.
 fn tails() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_WINDOW_TAILS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        std::env::var_os("DARNER_WINDOW_TAILS")
+            .map_or_else(|| !cfg!(test) && crate::residency::is_16gb_host(), |v| v == "1")
+    })
 }
 
 /// Tails begin on multiples of this. A longer tail is a new host buffer,
@@ -14157,6 +14182,12 @@ mod window_tests {
         assert_eq!(resolve_card_limits(Some(8192 * MIB), None, None), (512 << 10, 1474 * MIB));
         assert_eq!(resolve_card_limits(Some(10500 * MIB), None, None), (512 << 10, 1890 * MIB));
         assert_eq!(resolve_card_limits(Some(14779 * MIB), None, None), (MIB, 2048 * MIB));
+        assert_eq!(super::cap_small_vram_card_max(512 * MIB, Some(2855 * MIB), None), 192 * MIB);
+        assert_eq!(super::cap_small_vram_card_max(512 * MIB, Some(2855 * MIB), Some(512)), 512 * MIB);
+        assert_eq!(super::cap_small_vram_card_max(1474 * MIB, Some(8192 * MIB), None), 1474 * MIB);
+        assert_eq!(super::default_arena_card_mb(Some(2855 * MIB), false), 0);
+        assert_eq!(super::default_arena_card_mb(Some(2855 * MIB), true), 4096);
+        assert_eq!(super::default_arena_card_mb(Some(8192 * MIB), false), 4096);
     }
 
     /// #3597: copies of title buffers were made up to 97 hundredths of the budget, past the

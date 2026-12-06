@@ -374,7 +374,10 @@ fn idle_most() -> usize {
         std::env::var("DARNER_LIST_POOL_MOST")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .map_or(IDLE_MOST.0, |n| n.clamp(16, 4096))
+            .map_or_else(
+                || if !cfg!(test) && crate::residency::is_16gb_host() { 192 } else { IDLE_MOST.0 },
+                |n| n.clamp(16, 4096),
+            )
     })
 }
 
@@ -455,7 +458,8 @@ fn pools() -> bool {
 fn lazy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("DARNER_LIST_LAZY").is_some_and(|v| v == "1");
+        let on = std::env::var_os("DARNER_LIST_LAZY")
+            .map_or_else(|| !cfg!(test) && crate::residency::is_16gb_host(), |v| v == "1");
         if on {
             tracing::info!("submitted lists keep no host list until their reset (DARNER_LIST_LAZY)");
         }

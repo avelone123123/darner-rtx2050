@@ -277,6 +277,7 @@ fn host_spares(texture_limit: usize, pressure: bool, host_low: bool, critical: b
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
+        Some([budget, used, ..]) if budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 92 => 0,
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => spare_kept(),
         _ => SPARE,
     }
@@ -3532,6 +3533,8 @@ mod tests {
     fn empty_blocks_stay_while_the_card_has_room() {
         assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
         assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([100, 92, 0, 0]), true), 0);
+        assert_eq!(spares(Some([100, 100, 0, 0]), false), 0);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
     }

@@ -104,7 +104,13 @@ impl Quality {
 pub(crate) fn mode() -> Quality {
     static MODE: std::sync::OnceLock<Quality> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
-        let q = Quality::parse(std::env::var("DARNER_TEXTURE_QUALITY").ok().as_deref());
+        let asked = std::env::var("DARNER_TEXTURE_QUALITY").ok();
+        let q = match asked.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            Some(_) => Quality::parse(asked.as_deref()),
+            None if super::vram_budget().is_some_and(|b| b <= 3584 * (1 << 20)) => Quality::Half,
+            None if super::vram_budget().is_some_and(|b| b <= 5 * (1 << 30)) => Quality::Medium,
+            None => Quality::Full,
+        };
         if q != Quality::Full {
             tracing::info!(
                 quality = q.name(),

@@ -665,8 +665,19 @@ fn take_from(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: b
 /// first, so the emptier ones drain and go back whole ([`give_back`] lets a heap go
 /// only when every tile of it is free). In place order, a 2 h 40 min run ended with
 /// 3.8 GB of tiles spread over 5.7 GB of heaps in the PC's memory.
+fn pack_heaps_for(asked: Option<&str>, small_host: bool) -> bool {
+    match asked.map(str::trim) {
+        Some("0") => false,
+        Some(v) => v == "1" || small_host,
+        None => small_host,
+    }
+}
 fn pack_heaps() -> bool {
-    crate::asked_for!("DARNER_PAGE_PACK")
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let small_host = !cfg!(test) && crate::residency::is_16gb_host();
+        pack_heaps_for(std::env::var("DARNER_PAGE_PACK").ok().as_deref(), small_host)
+    })
 }
 
 /// The order heaps (place, free tiles) are taken from: by place, or with `pack`
@@ -3197,6 +3208,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         let fits = vec![(0, 200), (1, 3), (2, 0), (3, 3), (4, 64)];
         assert_eq!(super::heap_order(fits.clone(), false), vec![0, 1, 2, 3, 4]);
         assert_eq!(super::heap_order(fits, true), vec![1, 3, 4, 0]);
+        assert!(!super::pack_heaps_for(None, false));
+        assert!(super::pack_heaps_for(None, true));
+        assert!(super::pack_heaps_for(Some("1"), false));
+        assert!(!super::pack_heaps_for(Some("0"), true));
     }
 
     #[test]

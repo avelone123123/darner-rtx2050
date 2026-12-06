@@ -1139,6 +1139,11 @@ static PAGE_FILES: OnceLock<PathBuf> = OnceLock::new();
 pub fn use_page_files(dir: PathBuf) {
     let _ = PAGE_FILES.set(dir);
 }
+fn file_backed_pages() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("DARNER_FILE_BACKED_PAGES").is_some_and(|v| v == "1"));
+    *ON
+}
 
 /// A new file no other process can open while it backs a section. The
 /// delete-on-close flag handles normal lifetime; existing names are never
@@ -1913,7 +1918,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // The configured directory applies only under Wine. Native Windows
     // retains its existing pagefile sections even if it reads the same
     // cross-platform configuration.
-    let dir = on_wine().then(|| PAGE_FILES.get()).flatten().map(PathBuf::as_path);
+    let dir = (on_wine() || file_backed_pages())
+        .then(|| PAGE_FILES.get())
+        .flatten()
+        .map(PathBuf::as_path);
     let reused = (dir.is_none() && !on_wine() && kept::limit() != 0).then(|| kept::take(n)).flatten();
     let section = match reused.map_or_else(|| Section::new(size, n, dir), |k| Ok(Section::reused(k))) {
         Ok(section) => Arc::new(section),
@@ -3716,29 +3724,27 @@ fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bo
 /// Commits the section pages a view shows (once per page, whichever view).
 fn commit(base: usize, len: usize) -> bool {
     if on_wine() {
-        return true; // sections are committed whole there
+        return true;
     }
-    // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
         return true;
     }
-    // On commit limit, drop Darner's spare D3D12 upload buffers (they hold
-    // committed pages Windows can then reuse) and retry once.  16 GB systems
-    // hit the limit while streaming core_restofworld.rpf (~6.1 GB physical
-    // pages); logging freed_mb shows whether the pool had anything to give.
+    let mut error = std::io::Error::last_os_error();
     let freed = darner_gpu::trim_spare_chunks();
-    if freed > 0
-        && !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }
+    if freed > 0 {
+        if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }
             .is_null()
-    {
-        let freed_mb = freed / (1024 * 1024);
-        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !LOGGED.swap(true, Ordering::Relaxed) {
-            tracing::info!(freed_mb, "physical pages committed after spare scratch freed");
+        {
+            let freed_mb = freed / (1024 * 1024);
+            static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::info!(freed_mb, "physical pages committed after spare scratch freed");
+            }
+            return true;
         }
-        return true;
+        error = std::io::Error::last_os_error();
     }
-    commit_refused(len, "physical pages", std::io::Error::last_os_error());
+    commit_refused(len, "physical pages", error);
     false
 }
 
@@ -5645,6 +5651,35 @@ mod tests {
         std::fs::write(&not_a_directory, []).unwrap();
         assert!(Section::new(PAGE, 1, Some(&not_a_directory)).is_err());
         assert!(not_a_directory.is_file());
+    }
+    #[test]
+    fn file_backed_section_replaces_xmem_placeholder_and_writes_cleanly() {
+        use darner_gpu::memcalls::sys::UnmapViewOfFile;
+        let dir = tempfile::tempdir().unwrap();
+        let section = Arc::new(Section::new(2 * PAGE, 2, Some(dir.path())).unwrap());
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            2 * PAGE,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            GRAPHICS | ADDRESS_32BIT,
+            PAGE_NOACCESS,
+        );
+        assert!(!base.is_null());
+        let mut physical = Physical::default();
+        let slice = Slice {
+            section: section.clone(),
+            index: 0,
+        };
+        assert!(map(&mut physical, base as usize, 2 * PAGE, slice));
+        unsafe { base.cast::<u32>().write(0x5a5a_c3c3) };
+        let window_ptr = section.window(0, 1).unwrap() as *const u32;
+        assert_eq!(unsafe { window_ptr.read() }, 0x5a5a_c3c3);
+        physical.views.clear();
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: base });
+        }
+        drop(section);
+        assert_eq!(files_in(dir.path()), 0);
     }
 
     #[test]

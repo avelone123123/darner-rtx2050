@@ -356,6 +356,7 @@ const KEPT: &[&str] = &[
     "DARNER_CONFIG",
     "DARNER_GAME_DIR",
     "DARNER_CACHE_DIR",
+    "DARNER_FILE_BACKED_PAGES",
     "DARNER_DATA_DIR",
     "DARNER_STREAMLINE_DIR",
     "DARNER_FIDELITYFX_DIR",
@@ -642,6 +643,8 @@ pub(crate) struct Play {
     more: Vec<String>,
     #[arg(help = i18n::text("cli.play.preload"), long)]
     pub(crate) preload: bool,
+    #[arg(long)]
+    no_menu: bool,
 }
 
 /// What a preload is, said before it begins.
@@ -2654,13 +2657,20 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
 
     let home = home()?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
+    let skip_menu = o.no_menu || std::env::var_os("DARNER_NO_MENU").is_some_and(|v| v == "1");
     let menu_file = home.join("darner-settings.txt");
-    for line in migrate_settings(&menu_file) {
-        println!("{line}");
+    if !skip_menu {
+        for line in migrate_settings(&menu_file) {
+            println!("{line}");
+        }
+        #[cfg(windows)]
+        offer_auto_detect(&home);
     }
-    #[cfg(windows)]
-    offer_auto_detect(&home);
-    let mut menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    let mut menu = if skip_menu {
+        Vec::new()
+    } else {
+        parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default())
+    };
     // After the settings file is read: its `DARNER_UPDATE_CHECK=0` (and `--set`'s) count too.
     let update_check = std::env::var(UPDATE_CHECK).ok();
     check_for_update(update_check_off(&menu, &o.more, update_check.as_deref()));
@@ -2960,6 +2970,9 @@ fn restart_args(o: &Play) -> String {
     args.extend(["--fg-type".to_owned(), quoted(&o.fg_type), "--fps".to_owned(), o.fps.to_string()]);
     if o.reflex != "off" {
         args.extend(["--reflex".to_owned(), quoted(&o.reflex)]);
+    }
+    if o.no_menu {
+        args.push("--no-menu".to_owned());
     }
     for more in &o.more {
         // The running environment already carries this count. Let F1's saved choice win on restart.
@@ -3538,6 +3551,7 @@ mod tests {
             fps: 1000,
             more: Vec::new(),
             preload: false,
+            no_menu: false,
         }
     }
 

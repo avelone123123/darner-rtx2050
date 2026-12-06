@@ -237,18 +237,33 @@ fn small_budget(budget: u64) -> bool {
     budget != 0 && budget < 10 * GIB
 }
 
-fn has_upload_reserve(commit: u64, bake: bool) -> bool {
-    // Keep a protective floor against Rust/game OOM aborts without starving
-    // bindless world textures or one-shot ped decoration bakes when steady-state
-    // commit headroom sits in the 1-4 GiB range on 32 GiB hosts.
-    commit >= if bake { 256 * MIB } else { 512 * MIB }
+fn has_upload_reserve_for(commit: u64, bake: bool, low_ram: bool) -> bool {
+    let floor = if low_ram {
+        if bake { 192 * MIB } else { 384 * MIB }
+    } else if bake {
+        256 * MIB
+    } else {
+        512 * MIB
+    };
+    commit >= floor
 }
-
+fn has_growth_reserve_for(commit: u64, bake: bool, low_ram: bool) -> bool {
+    let floor = if low_ram {
+        if bake { 192 * MIB } else { 512 * MIB }
+    } else if bake {
+        256 * MIB
+    } else {
+        1024 * MIB
+    };
+    commit >= floor
+}
+#[cfg(test)]
+fn has_upload_reserve(commit: u64, bake: bool) -> bool {
+    has_upload_reserve_for(commit, bake, false)
+}
+#[cfg(test)]
 fn has_growth_reserve(commit: u64, bake: bool) -> bool {
-    // Growing a fresh 64 MiB upload block for speculative bindless prefetch
-    // requires more headroom than reusing slices already committed inside the
-    // staging pool.
-    commit >= if bake { 256 * MIB } else { 1024 * MIB }
+    has_growth_reserve_for(commit, bake, false)
 }
 
 /// Leave commit for game allocations and submissions already in flight while
@@ -258,7 +273,7 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    has_upload_reserve(sample_commit(now), bake)
+    has_upload_reserve_for(sample_commit(now), bake, is_16gb_host())
 }
 
 /// Whether the staging allocator may commit a brand-new OS upload buffer
@@ -269,7 +284,7 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    has_growth_reserve(sample_commit(now), bake)
+    has_growth_reserve_for(sample_commit(now), bake, is_16gb_host())
 }
 
 pub(crate) fn limited_host_ram() -> bool {
@@ -290,6 +305,10 @@ pub(crate) fn small_host_ram() -> bool {
     static SMALL: OnceLock<bool> = OnceLock::new();
     *SMALL.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys < 24 * GIB))
 }
+pub(crate) fn is_16gb_host() -> bool {
+    static SMALL16: OnceLock<bool> = OnceLock::new();
+    *SMALL16.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 20 * GIB))
+}
 
 /// The default of a switch whose size follows [`small_host_ram`]: the value
 /// read decides when given, else the small host's value or the large one's.
@@ -302,17 +321,37 @@ fn scaled_default_with(small_ram: bool, found: Option<u64>, small: u64, large: u
     found.unwrap_or(if small_ram { small } else { large })
 }
 
-fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
-    if was {
+fn next_pressure_for(was: bool, physical: u64, commit: u64, low_ram: bool) -> bool {
+    if low_ram {
+        if was {
+            physical < 2 * GIB || commit < 3 * GIB
+        } else {
+            physical <= 384 * MIB || commit <= 2 * GIB
+        }
+    } else if was {
         physical < 5 * GIB || commit < 6 * GIB
     } else {
         physical <= 3 * GIB || commit <= 4 * GIB
     }
 }
+#[cfg(test)]
+fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+    next_pressure_for(was, physical, commit, false)
+}
 
 /// [`next_pressure`]'s commit half alone, with the same lines.
+fn next_commit_pressure_for(was: bool, commit: u64, low_ram: bool) -> bool {
+    if low_ram {
+        if was { commit < 3 * GIB } else { commit <= 2 * GIB }
+    } else if was {
+        commit < 6 * GIB
+    } else {
+        commit <= 4 * GIB
+    }
+}
+#[cfg(test)]
 fn next_commit_pressure(was: bool, commit: u64) -> bool {
-    if was { commit < 6 * GIB } else { commit <= 4 * GIB }
+    next_commit_pressure_for(was, commit, false)
 }
 
 /// Commit headroom is low ([`next_commit_pressure`]), as of the last [`refresh`].
@@ -347,7 +386,7 @@ pub(crate) fn refresh() {
     // `DARNER_RAM_TRIM` (off unless asked for): handing untouched memory back.
     crate::ramtrim::second(physical, status.ullTotalPhys);
     let commit_was = COMMIT_PRESSURED.load(Ordering::Relaxed);
-    let commit_now = next_commit_pressure(commit_was, commit);
+    let commit_now = next_commit_pressure_for(commit_was, commit, is_16gb_host());
     if commit_now != commit_was {
         COMMIT_PRESSURED.store(commit_now, Ordering::Relaxed);
         tracing::info!(
@@ -357,7 +396,7 @@ pub(crate) fn refresh() {
         );
     }
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = next_pressure_for(was, physical, commit, is_16gb_host());
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -437,7 +476,8 @@ fn host_texture_idle_for(head: u64, total: u64) -> Option<u64> {
 /// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
 pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+    let floor = if is_16gb_host() { 2 * GIB } else { 1536 * MIB };
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < floor
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
@@ -1014,5 +1054,22 @@ mod tests {
         // bigger machines.
         assert_eq!(scaled_default_with(true, None, 128, 1024), 128);
         assert_eq!(scaled_default_with(false, None, 128, 1024), 1024);
+    }
+    #[test]
+    fn host_16gb_residency_thresholds_scale_safely() {
+        assert!(!has_upload_reserve_for(256 * MIB, false, true));
+        assert!(has_upload_reserve_for(384 * MIB, false, true));
+        assert!(has_upload_reserve_for(192 * MIB, true, true));
+        assert!(!has_growth_reserve_for(384 * MIB, false, true));
+        assert!(has_growth_reserve_for(512 * MIB, false, true));
+        assert!(!next_pressure_for(false, 512 * MIB, 3 * GIB, true));
+        assert!(next_pressure_for(false, 384 * MIB, 3 * GIB, true));
+        assert!(next_pressure_for(false, 2 * GIB, 2 * GIB, true));
+        assert!(next_pressure_for(true, 1 * GIB, 4 * GIB, true));
+        assert!(!next_pressure_for(true, 2 * GIB, 3 * GIB, true));
+        assert!(next_commit_pressure_for(false, 2 * GIB, true));
+        assert!(!next_commit_pressure_for(false, 3 * GIB, true));
+        assert!(next_commit_pressure_for(true, 2 * GIB, true));
+        assert!(!next_commit_pressure_for(true, 3 * GIB, true));
     }
 }

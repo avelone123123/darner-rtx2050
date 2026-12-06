@@ -3402,6 +3402,32 @@ fn counted_use(used: u64, free_in_blocks: u64, kept: u64) -> u64 {
 /// `DARNER_ROOM_REAL` says there is no room ([`room`]).
 #[cfg(any(windows, test))]
 const REAL_MARGIN: u64 = 256 << 20;
+pub(super) fn vram_budget() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        crate::host::host().and_then(|h| h.video_memory()).map(|[b, ..]| b).filter(|&b| b > 0)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+fn default_targets_room_mb(budget: u64) -> u64 {
+    if budget <= (5u64 << 30) {
+        ((budget >> 20) * 45 / 100).clamp(768, 1536)
+    } else if budget <= (8u64 << 30) {
+        2560
+    } else {
+        3072
+    }
+}
+fn real_margin_for(budget: u64) -> u64 {
+    if budget <= (5u64 << 30) {
+        REAL_MARGIN.min((budget / 16).max(96 << 20))
+    } else {
+        REAL_MARGIN
+    }
+}
 
 /// Since the start: askings of [`room`] that found room by the free space in
 /// texture blocks alone, with the card's memory in use at its budget.
@@ -3416,7 +3442,7 @@ static ROOM_REAL: [std::sync::atomic::AtomicU64; 1] =
 /// Ported from `readmet3xt-lab/foxhound` commit `4349ab56` (GPL-3.0-or-later).
 #[cfg(any(windows, test))]
 fn real_budget_blocks(credited: bool, budget: u64, used: u64) -> bool {
-    credited && used >= budget.saturating_sub(REAL_MARGIN)
+    credited && used >= budget.saturating_sub(real_margin_for(budget))
 }
 
 /// Applies the `DARNER_ROOM_REAL` guard decision when `guard_on` is enabled.
@@ -3436,14 +3462,20 @@ fn room_allowed(credited: bool, budget: u64, used: u64, guard_on: bool) -> bool 
 /// a run that did not end there had. More free space makes the idle sweep
 /// take copies the scene is using.
 #[cfg(windows)]
+fn keep_free_bytes_for(budget: Option<u64>, requested_mb: Option<u64>) -> u64 {
+    requested_mb.map_or_else(
+        || if budget.is_some_and(|b| b <= (5u64 << 30)) { 256 << 20 } else { 512 << 20 },
+        |mb| mb.min(8192) << 20,
+    )
+}
 fn keep_free_bytes() -> u64 {
-    static KEEP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *KEEP.get_or_init(|| {
+    static KEEP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let req = *KEEP.get_or_init(|| {
         std::env::var("DARNER_TEXTURE_KEEP_FREE_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(512 << 20, |mb| mb.min(8192) << 20)
-    })
+    });
+    keep_free_bytes_for(vram_budget(), req)
 }
 
 /// The bytes of host texture copies the dynamic reserve leaves room for:
@@ -3719,7 +3751,7 @@ pub(crate) fn targets_room_kept(memory: Option<[u64; 4]>) -> u64 {
             .map(|mb| mb.min(8192) << 20)
     });
     let most = requested.unwrap_or(match memory {
-        Some([budget, ..]) if budget <= (8u64 << 30) => 2560 << 20,
+        Some([budget, ..]) if budget > 0 => default_targets_room_mb(budget) << 20,
         _ => 3072 << 20,
     });
     static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -3905,16 +3937,20 @@ pub(crate) fn room_percent() -> u64 {
 /// `DARNER_TEXTURE_ROOM_PERCENT`; it stops the ordinary queue from spending
 /// the whole allowance before a face gets one.
 #[cfg(windows)]
+fn face_headroom_bytes_for(budget: Option<u64>, requested_mb: Option<u64>) -> u64 {
+    requested_mb
+        .unwrap_or(if budget.is_some_and(|b| b <= (5u64 << 30)) { 128 } else { 256 })
+        .clamp(0, 512)
+        << 20
+}
 fn face_headroom_bytes() -> u64 {
-    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MB.get_or_init(|| {
+    static MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let req = *MB.get_or_init(|| {
         std::env::var("DARNER_FACE_HEADROOM_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(256)
-            .clamp(0, 512)
-            << 20
-    })
+    });
+    face_headroom_bytes_for(vram_budget(), req)
 }
 
 /// The line [`room`] weighs the card's use against, in bytes of a budget
@@ -4005,6 +4041,9 @@ fn room_line_for(
 /// to textures there, and keeps 90 % on cards of 7.5 GB or less.
 #[cfg(any(windows, test))]
 fn line_for(budget: u64) -> u64 {
+    if budget > 0 && budget <= (5u64 << 30) {
+        return budget / 100 * 93;
+    }
     budget.saturating_sub((768u64 << 20).max(budget / 20)).max(budget / 100 * 90)
 }
 
@@ -4035,10 +4074,11 @@ fn line_for(budget: u64) -> u64 {
 fn commit_floor() -> u64 {
     static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *FLOOR.get_or_init(|| {
+        let default_mb = if crate::residency::is_16gb_host() { 2048 } else { COMMIT_FLOOR_MB };
         std::env::var("DARNER_TEXTURE_COMMIT_FLOOR_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(COMMIT_FLOOR_MB)
+            .unwrap_or(default_mb)
             << 20
     })
 }
@@ -4467,11 +4507,22 @@ fn empty_working_set() -> bool {
 /// Unlike `DARNER_TEXTURE_BUDGET_MB` it never refuses a new copy: at 5,000
 /// that limit turned the cafe black (run f-l12: 4,731 passes made none for
 /// lack of room) while copies idle for seconds stayed.
+fn soft_budget_for(requested_mb: u64, budget: Option<u64>) -> Option<u64> {
+    if requested_mb == 0 {
+        return None;
+    }
+    let bytes = requested_mb << 20;
+    match budget {
+        Some(b) if b > 0 && b <= (5u64 << 30) => Some(bytes.min(b / 100 * 40)),
+        _ => Some(bytes),
+    }
+}
 pub(crate) fn soft_budget() -> Option<u64> {
     static SOFT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *SOFT.get_or_init(|| {
         let mb = std::env::var("DARNER_TEXTURE_SOFT_MB").ok()?.trim().parse::<u64>().ok()?;
-        (mb > 0).then_some(mb << 20)
+        let budget = if cfg!(test) { None } else { vram_budget() };
+        soft_budget_for(mb, budget)
     })
 }
 
@@ -5295,10 +5346,11 @@ const COMPACT_HOLES: u64 = 512 << 20;
 fn compact_commit_floor() -> u64 {
     static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *FLOOR.get_or_init(|| {
+        let default_mb = if crate::residency::is_16gb_host() { 2048 } else { 4096 };
         std::env::var("DARNER_COMPACT_COMMIT_FLOOR_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(4096)
+            .unwrap_or(default_mb)
             << 20
     })
 }
@@ -10571,6 +10623,10 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(soft_keep(9 * gb, 7 * gb, (600_000, u64::MAX)), (SOFT_IDLE_MS, 2 * gb));
         assert_eq!(soft_keep(9 * gb, 7 * gb, (1_500, 3 * gb)), (1_500, 3 * gb));
         assert_eq!(soft_keep(9 * gb, 7 * gb, (5_000, gb)), (5_000, 2 * gb));
+        assert_eq!(soft_budget_for(0, Some(3 * gb)), None);
+        assert_eq!(soft_budget_for(3000, Some(3000 << 20)), Some((3000 << 20) / 100 * 40));
+        assert_eq!(soft_budget_for(640, Some(3000 << 20)), Some(640 << 20));
+        assert_eq!(soft_budget_for(3000, Some(8 * gb)), Some(3000 << 20));
     }
 
     #[test]
@@ -10656,6 +10712,23 @@ float4 lit() : SV_Target { return 1.0; }
         // 6 GB: 90 % (768 MiB would be more than a tenth).
         assert_eq!(line_for(6_000 * MIB), 6_000 * MIB / 100 * 90);
         assert_eq!(line_for(0), 0);
+    }
+    #[test]
+    fn rtx2050_4gb_budget_scales_without_starvation() {
+        const MIB: u64 = 1 << 20;
+        let b4 = 3367 * MIB;
+        assert_eq!(default_targets_room_mb(b4), 1515);
+        assert_eq!(default_targets_room_mb(8192 * MIB), 2560);
+        assert_eq!(default_targets_room_mb(12288 * MIB), 3072);
+        assert_eq!(real_margin_for(b4), b4 / 16);
+        assert_eq!(real_margin_for(12288 * MIB), REAL_MARGIN);
+        assert_eq!(line_for(b4), b4 / 100 * 93);
+        assert_eq!(keep_free_bytes_for(Some(b4), None), 256 << 20);
+        assert_eq!(keep_free_bytes_for(Some(8192 * MIB), None), 512 << 20);
+        assert_eq!(keep_free_bytes_for(Some(b4), Some(64)), 64 << 20);
+        assert_eq!(face_headroom_bytes_for(Some(b4), None), 128 << 20);
+        assert_eq!(face_headroom_bytes_for(Some(8192 * MIB), None), 256 << 20);
+        assert_eq!(face_headroom_bytes_for(Some(b4), Some(64)), 64 << 20);
     }
 
     /// The bench's 16 GB card (budget 15,209 MB) on a 32 GB PC: the line, the

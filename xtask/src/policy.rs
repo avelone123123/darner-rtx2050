@@ -61,6 +61,16 @@ const EXCEPTIONS: &[(&str, &[Rule], &str)] = &[
         "the project's own logo, shown in the README (owner's picture, 2026-12-01)",
     ),
     (
+        "docs/rtx2050-gameplay.jpg",
+        &[Rule::Type, Rule::Binary],
+        "owner-requested RTX 2050 laptop gameplay screenshot shown in README",
+    ),
+    (
+        "docs/rtx2050-telemetry.jpg",
+        &[Rule::Type, Rule::Binary],
+        "owner-requested RTX 2050 laptop telemetry screenshot shown in README",
+    ),
+    (
         "apps/darner/darner.ico",
         &[Rule::Type, Rule::Binary],
         "the project's own icon, built into darner.exe (owner's picture, 2026-12-01)",

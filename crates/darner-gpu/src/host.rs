@@ -2320,16 +2320,18 @@ fn create() -> anyhow::Result<Host> {
         // stopped (run 54, 08:32:01 to 08:32:06). Left as it is by default:
         // whether the card is slower with the shaders it then keeps is not
         // known.
-        if std::env::var_os("DARNER_D3D12_BACKGROUND").is_some_and(|v| v == "0")
-            && let Ok(device6) = device.cast::<ID3D12Device6>()
-        {
+        let bg_off = match std::env::var_os("DARNER_D3D12_BACKGROUND") {
+            Some(v) => v == "0",
+            None => crate::indirect::nvidia(&device),
+        };
+        if bg_off && let Ok(device6) = device.cast::<ID3D12Device6>() {
             let set = device6.SetBackgroundProcessingMode(
                 D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
                 D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
                 None,
                 None,
             );
-            tracing::info!(ok = set.is_ok(), "the host's background shader work is switched off (DARNER_D3D12_BACKGROUND=0)");
+            tracing::info!(ok = set.is_ok(), "the host's background shader work is switched off");
         }
         // `DARNER_DRIVER_CACHE=0`: the driver's own shader cache (and the
         // runtime's, for a driver without one) is not used by this run, so a
